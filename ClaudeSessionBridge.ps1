@@ -689,8 +689,9 @@ function Remove-Tombstoned([string]$Folder) {
     # deletes the copies of sessions the pool marks as deleted (deleted in any account = deleted in all)
     foreach ($t in Get-ChildItem -LiteralPath $Pool -Filter 'deleted_*' -File -EA SilentlyContinue) {
         $id = $t.Name.Substring(8)
-        if (Test-Path -LiteralPath (Join-Path $Pool "local_$id.json")) { continue }
-        Remove-Item -LiteralPath (Join-Path $Folder "local_$id.json") -Force -EA SilentlyContinue
+        if ([IO.File]::Exists("$Pool\local_$id.json")) { continue }
+        $copy = "$Folder\local_$id.json"
+        if ([IO.File]::Exists($copy)) { Remove-Item -LiteralPath $copy -Force -EA SilentlyContinue }
     }
 }
 
