@@ -111,9 +111,19 @@ function Wait-ClaudeClosed {
     return $true
 }
 
+# Finding Claude in the Start menu takes over a second, so "switch" starts looking while Claude closes.
+$script:appLookup = $null
+function Start-AppLookup {
+    if ($NoRelaunch -or $env:CSB_TEST_DATA) { return }
+    $ps = [powershell]::Create().AddScript({ Get-StartApps -EA SilentlyContinue | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1 })
+    $script:appLookup = @{ Shell = $ps; Handle = $ps.BeginInvoke() }
+}
+
 function Start-ClaudeDesktop {
     if ($NoRelaunch -or $env:CSB_TEST_DATA) { return }
-    $app = Get-StartApps -EA SilentlyContinue | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1
+    $app = $null
+    if ($script:appLookup) { try { $app = $script:appLookup.Shell.EndInvoke($script:appLookup.Handle) | Select-Object -First 1 } catch {} }
+    if (-not $app) { $app = Get-StartApps -EA SilentlyContinue | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1 }
     if ($app) { Start-Process "shell:AppsFolder\$($app.AppID)"; Write-Log 'Started Claude.' 'Green' }
 }
 
@@ -169,8 +179,9 @@ function Stop-ClaudeDesktop {
     if (-not $procs) { return }
     Write-Log 'Closing Claude...' 'Yellow'
     $r = Stop-Gracefully $procs
-    $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-ClaudeDesktop) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    # A non-zero result means Windows already waited for Claude and gave up, so don't wait as long again.
+    $deadline = (Get-Date).AddSeconds($(if ($r -eq 0) { 30 } else { 10 }))
+    while ((Get-ClaudeDesktop) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
     if (Get-ClaudeDesktop) {
         # Last resort. A sign-in from the last few seconds may be lost, and then Claude asks for it again once.
         Write-Log "Claude did not quit on request (code $r); forcing it closed." 'Yellow'
@@ -573,10 +584,14 @@ function Merge-IntoPool([string[]]$Sources, [string]$HiddenDir) {
     $archived = New-Object System.Collections.Generic.HashSet[string]
     $other = @{}  # filename -> newest FileInfo
     $dirs = @{}   # dirname -> list of source dirs
+    # Most folders hold identical copies. Copying keeps size and time, so a file with the same name, size
+    # and time as one already read is the same file, and is skipped. (Reading them all took ~20 seconds.)
+    $seen = New-Object System.Collections.Generic.HashSet[string]
 
     foreach ($src in $all) {
         foreach ($f in Get-ChildItem -LiteralPath $src -Force -EA SilentlyContinue) {
             if ($f.PSIsContainer) { if (-not $dirs[$f.Name]) { $dirs[$f.Name] = @() }; $dirs[$f.Name] += $f.FullName; continue }
+            if (-not $seen.Add("$($f.Name)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)")) { continue }
             if ($f.Name -match '^local_(.+)\.json$') {
                 $id = $Matches[1]; $s = Get-SessionStamp $f
                 if (-not $best[$id] -or $s -gt $best[$id].Stamp) { $best[$id] = @{ Stamp = $s; File = $f } }
@@ -998,6 +1013,7 @@ switch ($Command) {
         Assert-Name
         $target = Get-SavedAccounts | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
         if (-not $target) { throw "No saved account named '$Name'. Saved: $((Get-SavedAccounts).Name -join ', ')" }
+        Start-AppLookup
         Stop-ClaudeDesktop
         try { Invoke-Sync 'switch' } catch { Write-Log "Could not copy sessions between accounts: $($_.Exception.Message)" 'Yellow' }
         $cur = Get-CurrentProfile
